@@ -13,10 +13,22 @@
 # limitations under the License.
 """Connection check and team/account discovery."""
 
-from mcp.server.fastmcp import FastMCP
+from typing import Annotated
 
-from ..api_client import NetlifyClient
+from mcp.server.fastmcp import FastMCP
+from mcp.types import ToolAnnotations
+from pydantic import Field
+
+from ..api_client import NetlifyClient, NetlifyError
 from ._common import READ_ONLY, ClientFactory, run_tool
+
+
+Identifier = Annotated[str, Field(pattern=r"^[a-zA-Z0-9_-]{1,128}$")]
+DETAIL = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True)
+
+
+def metadata(category: str) -> dict:
+    return {"category": category, "tags": ["netlify", category], "requiresExplicitGrant": False}
 
 
 def register(mcp: FastMCP, client_factory: ClientFactory) -> None:
@@ -55,3 +67,33 @@ def register(mcp: FastMCP, client_factory: ClientFactory) -> None:
             }
 
         return await run_tool("netlify_list_accounts", client_factory, action)
+
+    async def lookup(name: str, path: str, identifier: str, fields: str) -> str:
+        async def action(client: NetlifyClient) -> dict:
+            try:
+                row = await client.get(f"{path}/{identifier}")
+            except NetlifyError as exc:
+                raise NetlifyError(exc.status_code, "Detail lookup failed") from None
+            if not isinstance(row, dict):
+                raise NetlifyError(502, "Unexpected detail response")
+            return {
+                key: row[key] for key in ["id", "created_at", *fields.split()]
+                if isinstance(row.get(key), str)
+            }
+
+        return await run_tool(f"netlify_get_{name}", client_factory, action)
+
+    @mcp.tool(annotations=DETAIL, meta=metadata("accounts"))
+    async def netlify_get_account(account_id: Identifier) -> str:
+        """Read a team summary by account ID."""
+        return await lookup("account", "accounts", account_id, "name slug type")
+
+    @mcp.tool(annotations=DETAIL, meta=metadata("deploys"))
+    async def netlify_get_deploy_by_id(deploy_id: Identifier) -> str:
+        """Read deployment status using a deploy ID."""
+        return await lookup("deploy_by_id", "deploys", deploy_id, "state branch commit_ref")
+
+    @mcp.tool(annotations=DETAIL, meta=metadata("submissions"))
+    async def netlify_get_submission(submission_id: Identifier) -> str:
+        """Read submission identifiers and timestamp without form contents."""
+        return await lookup("submission", "submissions", submission_id, "form_id")

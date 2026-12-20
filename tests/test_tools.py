@@ -32,6 +32,9 @@ CREDS = NetlifyCredentials("token-123")
 # Tool names are a public contract: existing agents and tenant connections depend
 # on them. Changing this snapshot is a breaking change (SOP §13).
 EXPECTED_TOOLS: dict[str, set[str]] = {
+    "netlify_get_account": {"account_id"},
+    "netlify_get_deploy_by_id": {"deploy_id"},
+    "netlify_get_submission": {"submission_id"},
     "netlify_test_connection": set(),
     "netlify_list_accounts": set(),
     "netlify_list_sites": set(),
@@ -79,8 +82,8 @@ def test_tool_names_are_stable(tools):
 
 
 def test_tools_list_snapshot(tools):
-    """TC25: exactly 31 tools; no description over 500 chars / first line over 100."""
-    assert len(tools) == 31
+    """TC25: exactly 34 tools; no description over 500 chars / first line over 100."""
+    assert len(tools) == 34
     for name, tool in tools.items():
         description = (tool.description or "").strip()
         assert description, f"{name} has no description"
@@ -423,3 +426,18 @@ async def test_error_mapping_timeout_returns_upstream_error_envelope(monkeypatch
     result = await _call(monkeypatch, rec, "netlify_list_sites", {})
     assert result["error"]["code"] == "upstream_error"
     assert result["error"]["retryable"] is True
+
+
+@pytest.mark.parametrize("name,key,path", [
+    ("netlify_get_account", "account_id", "accounts"),
+    ("netlify_get_deploy_by_id", "deploy_id", "deploys"),
+    ("netlify_get_submission", "submission_id", "submissions"),
+])
+async def test_reviewed_detail(monkeypatch, tools, name, key, path):
+    rec = Recorder(default={"id": "id-1", "data": "private", "name": {"secret": "hidden"}})
+    assert await _call(monkeypatch, rec, name, {key: "id-1"}) == {"id": "id-1"}
+    assert len(rec.calls(path + "/id-1", "GET")) == 1
+    assert tools[name].meta["requiresExplicitGrant"] is False
+    for bad in ("../x", "a?x", "%2F", "a#b"):
+        assert "error" in await _call(monkeypatch, rec, name, {key: bad})
+    assert len(rec.requests) == 1
