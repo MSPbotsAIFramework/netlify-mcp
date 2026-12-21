@@ -54,9 +54,9 @@ def create_mcp_server(settings: Settings | None = None) -> EnvelopeFastMCP:
 
     client_factory = get_client_from_context
 
-    from .tools import connection, deploys, dns, env_vars, forms, sites
+    from .tools import connection, deploys, details, dns, env_vars, forms, sites
 
-    for module in (connection, sites, deploys, env_vars, forms, dns):
+    for module in (connection, sites, deploys, details, env_vars, forms, dns):
         module.register(mcp, client_factory)
 
     return mcp

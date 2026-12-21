@@ -32,6 +32,8 @@ CREDS = NetlifyCredentials("token-123")
 # Tool names are a public contract: existing agents and tenant connections depend
 # on them. Changing this snapshot is a breaking change (SOP §13).
 EXPECTED_TOOLS: dict[str, set[str]] = {
+    "netlify_get_deploy_by_id": {"site_id", "deploy_id"},
+    "netlify_get_submission": {"site_id", "form_id", "submission_id"},
     "netlify_get_account": {"account_id"},
     "netlify_test_connection": set(),
     "netlify_list_accounts": set(),
@@ -80,8 +82,8 @@ def test_tool_names_are_stable(tools):
 
 
 def test_tools_list_snapshot(tools):
-    """TC25: exactly 32 tools; no description over 500 chars / first line over 100."""
-    assert len(tools) == 32
+    """TC25: exactly 34 tools; no description over 500 chars / first line over 100."""
+    assert len(tools) == 34
     for name, tool in tools.items():
         description = (tool.description or "").strip()
         assert description, f"{name} has no description"
@@ -439,3 +441,51 @@ async def test_reviewed_detail(monkeypatch, tools, name, key, path):
     assert len(rec.requests) == 1
     mismatch = Recorder(default={"id": "other", "name": "unexpected"})
     assert "error" in await _call(monkeypatch, mismatch, name, {key: "id-1"})
+
+
+async def test_deploy_visibility(monkeypatch):
+    obj = dict(id="d", site_id="s", state="ready", branch="main", body="hidden")
+    args = dict(site_id="s", deploy_id="d", page=2)
+    for detail in (obj, dict(obj, site_id="other"), dict(obj, id="other"), httpx.Response(403, json={"message": "hidden"})):
+        rec = Recorder({"sites/s/deploys": [obj], "deploys/d": detail})
+        got = await _call(monkeypatch, rec, "netlify_get_deploy_by_id", args)
+        assert "hidden" not in str(got)
+        assert rec.requests[0].url.params["page"] == "2"
+        if detail is obj:
+            assert got == dict(id="d", state="ready", branch="main")
+        else:
+            assert "error" in got
+
+
+@pytest.mark.parametrize("bad", ["none", "site", "form", "key", "repeat", "missing", "type", "denied", "conflict", "overflow"])
+async def test_submission_visibility(monkeypatch, bad):
+    form = dict(id="f", site_id="s")
+    obj = dict(id="a", number=1, created_at="2026-12-21T00:00:00Z", body="hidden", email="hidden")
+    paths = {"sites/s/forms": [form], "forms/f/submissions": [obj], "submissions/a": [obj]}
+    if bad == "site":
+        paths["sites/s/forms"] = [dict(form, site_id="other")]
+    if bad == "form":
+        paths["forms/f/submissions"] = [dict(obj, form_id="other")]
+    if bad == "key":
+        paths["submissions/a"] = [dict(obj, id="other")]
+    if bad == "repeat":
+        paths["submissions/a"] = [obj, obj]
+    if bad == "missing":
+        paths["forms/f/submissions"] = []
+    if bad == "type":
+        paths["submissions/a"] = obj
+    if bad == "denied":
+        paths["submissions/a"] = httpx.Response(403, json={"message": "hidden"})
+    if bad == "conflict":
+        paths["submissions/a"] = [dict(obj, site_id="other")]
+    if bad == "overflow":
+        paths["forms/f/submissions"] = [obj] + [{}] * 100
+    rec = Recorder(paths)
+    got = await _call(monkeypatch, rec, "netlify_get_submission", dict(site_id="s", form_id="f", submission_id="a"))
+    assert "hidden" not in str(got)
+    if bad == "none":
+        assert got == dict(id="a", number=1, created_at=obj["created_at"])
+    else:
+        assert "error" in got
+    if bad in {"site", "form", "missing", "overflow"}:
+        assert not rec.calls("submissions/a")
