@@ -74,7 +74,7 @@ def register(mcp: FastMCP, client_factory: ClientFactory) -> None:
                 row = await client.get(f"{path}/{identifier}")
             except NetlifyError as exc:
                 raise NetlifyError(exc.status_code, "Detail lookup failed") from None
-            if not isinstance(row, dict):
+            if not isinstance(row, dict) or row.get("id") != identifier:
                 raise NetlifyError(502, "Unexpected detail response")
             return {
                 key: row[key] for key in ["id", "created_at", *fields.split()]
@@ -87,13 +87,3 @@ def register(mcp: FastMCP, client_factory: ClientFactory) -> None:
     async def netlify_get_account(account_id: Identifier) -> str:
         """Read a team summary by account ID."""
         return await lookup("account", "accounts", account_id, "name slug type")
-
-    @mcp.tool(annotations=DETAIL, meta=metadata("deploys"))
-    async def netlify_get_deploy_by_id(deploy_id: Identifier) -> str:
-        """Read deployment status using a deploy ID."""
-        return await lookup("deploy_by_id", "deploys", deploy_id, "state branch commit_ref")
-
-    @mcp.tool(annotations=DETAIL, meta=metadata("submissions"))
-    async def netlify_get_submission(submission_id: Identifier) -> str:
-        """Read submission identifiers and timestamp without form contents."""
-        return await lookup("submission", "submissions", submission_id, "form_id")

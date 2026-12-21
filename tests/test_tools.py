@@ -33,8 +33,6 @@ CREDS = NetlifyCredentials("token-123")
 # on them. Changing this snapshot is a breaking change (SOP §13).
 EXPECTED_TOOLS: dict[str, set[str]] = {
     "netlify_get_account": {"account_id"},
-    "netlify_get_deploy_by_id": {"deploy_id"},
-    "netlify_get_submission": {"submission_id"},
     "netlify_test_connection": set(),
     "netlify_list_accounts": set(),
     "netlify_list_sites": set(),
@@ -82,8 +80,8 @@ def test_tool_names_are_stable(tools):
 
 
 def test_tools_list_snapshot(tools):
-    """TC25: exactly 34 tools; no description over 500 chars / first line over 100."""
-    assert len(tools) == 34
+    """TC25: exactly 32 tools; no description over 500 chars / first line over 100."""
+    assert len(tools) == 32
     for name, tool in tools.items():
         description = (tool.description or "").strip()
         assert description, f"{name} has no description"
@@ -430,8 +428,6 @@ async def test_error_mapping_timeout_returns_upstream_error_envelope(monkeypatch
 
 @pytest.mark.parametrize("name,key,path", [
     ("netlify_get_account", "account_id", "accounts"),
-    ("netlify_get_deploy_by_id", "deploy_id", "deploys"),
-    ("netlify_get_submission", "submission_id", "submissions"),
 ])
 async def test_reviewed_detail(monkeypatch, tools, name, key, path):
     rec = Recorder(default={"id": "id-1", "data": "private", "name": {"secret": "hidden"}})
@@ -441,3 +437,5 @@ async def test_reviewed_detail(monkeypatch, tools, name, key, path):
     for bad in ("../x", "a?x", "%2F", "a#b"):
         assert "error" in await _call(monkeypatch, rec, name, {key: bad})
     assert len(rec.requests) == 1
+    mismatch = Recorder(default={"id": "other", "name": "unexpected"})
+    assert "error" in await _call(monkeypatch, mismatch, name, {key: "id-1"})
