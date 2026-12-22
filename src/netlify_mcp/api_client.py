@@ -133,13 +133,14 @@ class NetlifyClient:
         return (await self.request("DELETE", path, params=params))[0]
 
     async def request(
-        self, method: str, path: str, params: dict[str, Any] | None = None, body: Any = None
+        self, method: str, path: str, params: dict[str, Any] | None = None, body: Any = None,
+        extra_headers: dict[str, str] | None = None,
     ) -> tuple[Any, httpx.Response]:
         """Returns ``(body, response)``; the response is kept so list tools can read ``Link``."""
         http = self._http or _get_shared_http_client()
         url = f"{self.base_url}/{path.lstrip('/')}"
         query = {k: _param_value(v) for k, v in (params or {}).items() if v is not None}
-        headers = self._headers()
+        headers = {**(extra_headers or {}), **self._headers()}
         started = time.monotonic()
         attempt = 0
         while True:
@@ -216,3 +217,20 @@ def _error_message(resp: httpx.Response, path: str) -> str:
         if message:
             return f"{fallback}: {str(message)[:500]}"
     return fallback
+
+
+
+class GeneratedClient:
+    """Adapter for spec-generated tools: returns only the body and maps spec paths onto the client's base URL."""
+
+    def __init__(self, client: "NetlifyClient") -> None:
+        self._client = client
+
+    async def request(self, method: str, path: str, *, params=None, json_body=None, headers=None, **_unused: Any) -> Any:
+        if not path.startswith("/"):
+            raise NetlifyError(400, "Invalid path")
+        strip = '/api/v1'
+        if strip and path.startswith(strip + "/"):
+            path = path[len(strip):]
+        data, _ = await self._client.request(method, path, params=params, body=json_body, extra_headers=headers)
+        return data
