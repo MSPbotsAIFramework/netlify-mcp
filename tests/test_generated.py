@@ -390,6 +390,21 @@ async def test_secret_value_only_in_the_secret_tool_answer():
 
 
 @pytest.mark.asyncio
+async def test_secret_tool_keeps_long_string_whole_but_ordinary_tool_is_cut():
+    long = "T" * 2500  # fake token / presigned url
+    upstream = {"id": "s1", "token": long, "url": long}
+    app = _app()
+    ordinary = BY["netlify_get_site_ca3ced"]
+    for op, whole in ((BY["netlify_get_site_database"], True), (ordinary, False)):
+        with respx.mock(assert_all_called=True) as mock:
+            mock.route(method=op["method"], path=_expected_path(op)).mock(return_value=httpx.Response(200, json=upstream))
+            out = _text(await app.call_tool(op["name"], _args(op)))
+        assert (long in out) is whole, op["name"]
+        if not whole:
+            assert "T" * G.MAX_STR in out and "T" * (G.MAX_STR + 1) not in out
+
+
+@pytest.mark.asyncio
 async def test_change_tool_path_sends_once_on_500_and_429():
     app = _app()
     ops = [o for o in OPS if o["cls"] == "write"][:1] + [o for o in OPS if o["cls"] == "high_risk" and o["method"] == "DELETE"][:1]
