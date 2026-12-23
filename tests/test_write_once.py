@@ -155,3 +155,12 @@ def test_bodies():
 
 def test_shared_client_does_not_follow_redirects():
     assert api_client._get_shared_http_client().follow_redirects is False
+
+
+def test_non_json_200_on_write_unknown_read_unchanged():
+    c, calls = make(lambda r: httpx.Response(200, headers={"content-type": "text/html"}, text="<html>gateway</html>"))
+    with pytest.raises(NetlifyError) as ei:
+        run(write(c, json_body={"a": 1}))
+    assert len(calls) == 1
+    assert ei.value.outcome == "unknown" and ei.value.retryable is False
+    assert run(c.request("GET", "/api/v1/sites")) == {"raw_response": "<html>gateway</html>"}

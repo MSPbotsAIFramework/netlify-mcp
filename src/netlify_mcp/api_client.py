@@ -228,6 +228,8 @@ class NetlifyClient:
             try:
                 return resp.json(), resp
             except ValueError:
+                if strict_write:
+                    raise NetlifyError(resp.status_code, f"Netlify answered {method} {path} with something that is not JSON (HTTP {resp.status_code}).", "unknown")
                 return {"raw_response": resp.text[:2000]}, resp
 
 
