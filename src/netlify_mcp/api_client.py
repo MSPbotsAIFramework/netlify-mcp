@@ -14,6 +14,7 @@
 """Async client for the Netlify REST API (v1)."""
 
 import asyncio
+import json
 import logging
 import time
 from dataclasses import dataclass
@@ -88,10 +89,21 @@ def classify_status(status_code: int) -> tuple[str, bool]:
 
 
 class NetlifyError(Exception):
-    def __init__(self, status_code: int, message: str):
+    def __init__(self, status_code: int, message: str, outcome: str | None = None):
         self.status_code = status_code
         self.message = message
+        # Writes of generated tools only: "unknown" = the change may have run, "refused" = it did not run (429).
+        self.outcome = outcome
         super().__init__(f"Netlify API error {status_code}: {message}")
+
+    @property
+    def refused(self) -> bool | None:
+        """Read by tools/generated.py: True when Netlify did not run the write, False when it may have."""
+        return None if self.outcome is None else self.outcome == "refused"
+
+    @property
+    def retryable(self) -> bool | None:
+        return None if self.outcome is None else self.outcome == "refused"
 
     def to_envelope(self) -> str:
         code, retryable = classify_status(self.status_code)
@@ -134,13 +146,35 @@ class NetlifyClient:
 
     async def request(
         self, method: str, path: str, params: dict[str, Any] | None = None, body: Any = None,
-        extra_headers: dict[str, str] | None = None,
+        extra_headers: dict[str, str] | None = None, strict_write: bool = False,
+        form_body: Any = None, multipart_body: Any = None, content: bytes | None = None,
+        content_type: str | None = None,
     ) -> tuple[Any, httpx.Response]:
-        """Returns ``(body, response)``; the response is kept so list tools can read ``Link``."""
+        """Returns ``(body, response)``; the response is kept so list tools can read ``Link``.
+
+        strict_write: the call changes data. It is sent once (no retry, not even on 429), redirects
+        and empty answers are not taken as success, and the error says whether the change may have run.
+        """
         http = self._http or _get_shared_http_client()
         url = f"{self.base_url}/{path.lstrip('/')}"
         query = {k: _param_value(v) for k, v in (params or {}).items() if v is not None}
         headers = {**(extra_headers or {}), **self._headers()}
+        send: dict[str, Any] = {}
+        if content is not None:
+            send["content"] = content
+            if content_type:
+                headers["Content-Type"] = content_type
+        elif form_body is not None:
+            send["data"] = form_body
+        elif multipart_body is not None:
+            files, data = _split_multipart(multipart_body)
+            send["files"] = files or None
+            send["data"] = data or None
+            if not files:  # httpx only builds multipart when there is a file part
+                send["files"] = {k: (None, v) for k, v in data.items()}
+                send.pop("data")
+        else:
+            send["json"] = body
         started = time.monotonic()
         attempt = 0
         while True:
@@ -148,7 +182,7 @@ class NetlifyClient:
             resp: httpx.Response | None = None
             error: NetlifyError | None = None
             try:
-                resp = await http.request(method, url, params=query, json=body, headers=headers)
+                resp = await http.request(method, url, params=query, headers=headers, follow_redirects=False, **send)
                 status = resp.status_code
             except httpx.TimeoutException:
                 status, error = 0, NetlifyError(0, f"Timed out calling Netlify ({method} {path})")
@@ -164,7 +198,7 @@ class NetlifyClient:
             # failures are retried only for reads, so a write never runs twice.
             # Netlify's own deploy-related rate limit (3/min, 100/day) is the most
             # common source of 429s here, surfaced as rate_limited/retryable=true.
-            retryable = status == 429 or (method == "GET" and (status == 0 or status >= 500))
+            retryable = not strict_write and (status == 429 or (method == "GET" and (status == 0 or status >= 500)))
             if retryable and attempt < _MAX_RETRIES:
                 delay = _retry_delay(resp, attempt)
                 if time.monotonic() - started + delay < _CALL_BUDGET_SECONDS:
@@ -172,16 +206,41 @@ class NetlifyClient:
                     await asyncio.sleep(delay)
                     continue
             if error is not None:
+                if strict_write:
+                    error.outcome = "unknown"
                 raise error
             assert resp is not None
             if resp.status_code >= 400:
-                raise NetlifyError(resp.status_code, _error_message(resp, path))
+                outcome = None
+                if strict_write:
+                    if resp.status_code == 429:
+                        outcome = "refused"
+                    elif resp.status_code >= 500 or resp.status_code in (408, 425):
+                        outcome = "unknown"
+                raise NetlifyError(resp.status_code, _error_message(resp, path), outcome)
+            if strict_write:
+                if 300 <= resp.status_code < 400:
+                    raise NetlifyError(resp.status_code, f"Netlify answered {method} {path} with a redirect (HTTP {resp.status_code}).", "unknown")
+                if resp.status_code != 204 and not resp.content.strip():
+                    raise NetlifyError(resp.status_code, f"Netlify answered {method} {path} with an empty response (HTTP {resp.status_code}).", "unknown")
             if not resp.content or not resp.content.strip():
                 return None, resp
             try:
                 return resp.json(), resp
             except ValueError:
                 return {"raw_response": resp.text[:2000]}, resp
+
+
+def _split_multipart(body: Any) -> tuple[dict[str, Any], dict[str, Any]]:
+    """dict -> (files, fields). bytes/tuple values are file parts; everything else is a text field."""
+    files: dict[str, Any] = {}
+    data: dict[str, Any] = {}
+    for k, v in (body or {}).items():
+        if isinstance(v, (bytes, tuple)):
+            files[k] = v
+        elif v is not None:
+            data[k] = json.dumps(v) if isinstance(v, (dict, list)) else str(_param_value(v))
+    return files, data
 
 
 def _param_value(value: Any) -> Any:
@@ -226,11 +285,22 @@ class GeneratedClient:
     def __init__(self, client: "NetlifyClient") -> None:
         self._client = client
 
-    async def request(self, method: str, path: str, *, params=None, json_body=None, headers=None, **_unused: Any) -> Any:
+    async def request(
+        self, method: str, path: str, *, params=None, json_body=None, headers=None, form_body=None,
+        multipart_body=None, content=None, content_type=None, side_effect: bool = False,
+        strict_write: bool | None = None, **_unused: Any,
+    ) -> Any:
         if not path.startswith("/"):
             raise NetlifyError(400, "Invalid path")
         strip = '/api/v1'
         if strip and path.startswith(strip + "/"):
             path = path[len(strip):]
-        data, _ = await self._client.request(method, path, params=params, body=json_body, extra_headers=headers)
+        if strict_write is None:
+            strict_write = method.upper() != "GET" or bool(side_effect)
+        if isinstance(content, str):
+            content = content.encode("utf-8")
+        data, _ = await self._client.request(
+            method, path, params=params, body=json_body, extra_headers=headers, strict_write=strict_write,
+            form_body=form_body, multipart_body=multipart_body, content=content, content_type=content_type,
+        )
         return data

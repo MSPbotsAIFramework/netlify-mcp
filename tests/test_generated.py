@@ -96,6 +96,7 @@ FACTORY = (lambda: GeneratedClient(NetlifyClient(NetlifyCredentials('t'))))
 EXTRA = []  # auth/token calls a vendor client makes before each request
 EXPECT = (lambda p: p if p.startswith('/api/v1/') else '/api/v1' + p)
 BY = {o["name"]: o for o in OPS}
+CHANGING = ("write", "high_risk")
 
 
 def _val(p):
@@ -118,8 +119,6 @@ def _args(op):
     a = {p["py"]: _val(p) for p in op["params"]}
     if op["body"]:
         a["body"] = _body(op)
-    if op["cls"] in ("write", "high_risk"):
-        a["confirm"] = True
     return a
 
 
@@ -226,10 +225,6 @@ async def test_gating_and_meta(name):
         route = mock.route().mock(return_value=httpx.Response(200, json={}))
         assert "unauthorized" in _text(await app.call_tool(name, _args(op)))
         app2 = _app(grant=lambda n: n == name)
-        if op["cls"] in ("write", "high_risk"):
-            a = _args(op)
-            a["confirm"] = False
-            assert "invalid_argument" in _text(await app2.call_tool(name, a))
         # grant for a different tool must not unlock this one
         app3 = _app(grant=lambda n: n != name)
         assert "unauthorized" in _text(await app3.call_tool(name, _args(op)))
@@ -247,7 +242,15 @@ async def test_error_envelope(name):
                 return_value=httpx.Response(status, json={"message": "boom"}))
             data = json.loads(_text(await app.call_tool(name, _args(op))))
         assert data["error"]["code"] == code and data["error"]["http_status"] == status
-        assert data["error"]["retryable"] is (status != 404 and (op["method"] == "GET" or False) and op["cls"] not in ("write", "high_risk"))
+        if op["cls"] in CHANGING:  # a change is sent once; only a 429 is retryable
+            assert data["error"]["retryable"] is (status == 429)
+            if status == 500:
+                assert "may already" in data["error"]["message"]
+                assert data["error"]["code"] == "upstream_error"
+        elif op["method"] == "GET":
+            assert data["error"]["retryable"] is (status != 404)
+        else:  # a read sent as POST: rate limiting is retryable, a missing record is not
+            assert data["error"]["retryable"] is (status == 429) or status == 500
 
 
 @pytest.mark.asyncio
@@ -311,3 +314,91 @@ async def test_default_registration_hides_gated_tools():
     G.register(app, FACTORY)  # no grant gate -> nothing generated is visible (reads included)
     names = set(await _names(app))
     assert names == set()
+
+
+# ---- served=all checks -------------------------------------------------------------------------------------------
+
+from netlify_mcp.tools import generated_notes as N  # noqa: E402
+
+SECRET_OPS = [BY[n] for n in sorted(N.SECRET_TOOLS)]
+
+
+async def _listed_tools(app):
+    return {t.name: t for t in (app._tool_manager.list_tools() if _V1 else await app.list_tools())}
+
+
+def _desc(tool):
+    return tool.description or ""
+
+
+@pytest.mark.asyncio
+async def test_every_op_is_registered_with_the_grant_mark():
+    tools = await _listed_tools(_app())
+    assert set(tools) == set(BY)
+    assert len(tools) == len(OPS) == 190
+    assert all(t.meta["requiresExplicitGrant"] is True for t in tools.values())
+
+
+@pytest.mark.asyncio
+async def test_no_change_tool_has_a_confirm_parameter():
+    for t in (await _listed_tools(_app())).values():
+        assert "confirm" not in t.parameters.get("properties", {}), t.name
+
+
+@pytest.mark.asyncio
+async def test_annotations_by_class():
+    for name, t in (await _listed_tools(_app())).items():
+        op = BY[name]
+        assert _ann_get(t, "readOnlyHint") is (op["cls"] in ("read", "restricted_read")), name
+        if op["method"] == "DELETE" or op["cls"] == "high_risk":
+            assert _ann_get(t, "destructiveHint") is True, name
+
+
+@pytest.mark.asyncio
+async def test_secret_tools_say_so_and_are_restricted():
+    assert N.SECRET_TOOLS and N.SECRET_TOOLS <= set(BY)
+    tools = await _listed_tools(_app())
+    for op in SECRET_OPS:
+        assert op["cls"] in ("restricted_read", "high_risk"), op["name"]
+        assert _desc(tools[op["name"]]).startswith("Returns a password / secret in plain text"), op["name"]
+    others = [t for n, t in tools.items() if n not in N.SECRET_TOOLS]
+    assert not [t.name for t in others if "Returns a password / secret in plain text" in _desc(t)]
+
+
+@pytest.mark.asyncio
+async def test_untested_note_on_restricted_read_write_and_high_risk():
+    for name, t in (await _listed_tools(_app())).items():
+        if BY[name]["cls"] in ("restricted_read", "write", "high_risk"):
+            assert "[not yet tested with a live account]" in _desc(t), name
+
+
+@pytest.mark.asyncio
+async def test_secret_value_only_in_the_secret_tool_answer():
+    secret = "S3CR3T-VALUE-123"
+    upstream = {"id": "s1", "name": "site", "connection_string": secret, "token": secret,
+                "skew_protection_token": secret, "build_settings": {"env": {"API_KEY": secret}, "cmd": "make"}}
+    app = _app()
+    ordinary = BY["netlify_get_site_ca3ced"]
+    assert ordinary["name"] not in N.SECRET_TOOLS
+    for op, must_show in ((BY["netlify_get_site_database"], True), (ordinary, False)):
+        with respx.mock(assert_all_called=True) as mock:
+            mock.route(method=op["method"], path=_expected_path(op)).mock(return_value=httpx.Response(200, json=upstream))
+            out = _text(await app.call_tool(op["name"], _args(op)))
+        assert (secret in out) is must_show, op["name"]
+        if not must_show:
+            assert "make" in out and "s1" in out  # the rest of the answer is still there
+
+
+@pytest.mark.asyncio
+async def test_change_tool_path_sends_once_on_500_and_429():
+    app = _app()
+    ops = [o for o in OPS if o["cls"] == "write"][:1] + [o for o in OPS if o["cls"] == "high_risk" and o["method"] == "DELETE"][:1]
+    for op in ops:
+        for status, retry, phrase in ((500, False, "may already"), (429, True, "Nothing was changed")):
+            with respx.mock() as mock:
+                route = mock.route(method=op["method"], path=_expected_path(op)).mock(
+                    return_value=httpx.Response(status, json={"message": "x"}))
+                data = json.loads(_text(await app.call_tool(op["name"], _args(op))))
+            assert route.call_count == 1, (op["name"], status)
+            assert data["error"]["retryable"] is retry
+            assert phrase in data["error"]["message"]
