@@ -41,7 +41,7 @@ INSTRUCTIONS = (
 )
 
 
-def create_mcp_server(settings: Settings | None = None) -> EnvelopeFastMCP:
+def create_mcp_server(settings: Settings | None = None, check_grant=None) -> EnvelopeFastMCP:
     """Build the FastMCP server and register every tool."""
     mcp = EnvelopeFastMCP(
         name="netlify-mcp",
@@ -58,5 +58,14 @@ def create_mcp_server(settings: Settings | None = None) -> EnvelopeFastMCP:
 
     for module in (connection, sites, deploys, details, env_vars, forms, dns):
         module.register(mcp, client_factory)
+
+    from .api_client import GeneratedClient
+    from .tools import generated
+
+    def generated_factory():
+        client = client_factory()
+        return None if client is None else GeneratedClient(client)
+
+    generated.register(mcp, generated_factory, check_grant=check_grant)
 
     return mcp
